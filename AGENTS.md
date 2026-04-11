@@ -1139,3 +1139,320 @@ For deeper exploration of specific topics, refer to the context files located in
 - GitHub: https://github.com/payloadcms/payload
 - Examples: https://github.com/payloadcms/payload/tree/main/examples
 - Templates: https://github.com/payloadcms/payload/tree/main/templates
+
+---
+
+# Aurum Design ERP — Project-Specific Rules
+
+> These rules EXTEND the Payload CMS rules above. They are specific to this ERP project.
+> When a project rule conflicts with a generic Payload rule, the project rule wins.
+
+## 📚 Reference Documents (Read Before Coding)
+
+Before making any changes, consult these docs in `docs/in-scope/`:
+
+| File | What It Contains | When to Read |
+|---|---|---|
+| `implementation_plan.md` | All collections, fields, hooks, RBAC strategy, gap fixes (G1-G21) | Before creating/modifying any collection |
+| `api_plan.md` | All custom endpoints, hook logic, frontend flow | Before creating/modifying any endpoint or hook |
+| `detailed_spec.md` | TypeScript interfaces, folder structure, request/response types | Before writing any TypeScript code |
+| `libraries.md` | Allowed dependencies and versions | Before adding any npm package |
+| `workflow.md` | Build order, step dependencies, verification gates | Before starting a new development step |
+
+## 🔒 RBAC Rules (CRITICAL)
+
+### Dynamic Permission System
+
+This project uses a **dynamic RBAC system** — NOT hardcoded `isAdmin()` checks.
+
+```typescript
+// ❌ FORBIDDEN: Hardcoded role checks
+if (req.user?.roles?.includes('admin')) return true;
+const isAdmin = (user) => user?.roles?.includes('admin');
+
+// ✅ REQUIRED: Use the dynamic permission system
+import { setAccessControl } from '@/utils/setAccessControl';
+return setAccessControl(req.user, 'attendanceLogs:read');
+```
+
+### Access Control Returns
+
+`setAccessControl()` can return three types — handle all of them:
+
+```typescript
+// 1. true            — full access (user has {slug}:{action} permission)
+// 2. { where clause } — scoped access (user has {slug}:readOwn — returns query constraint)
+// 3. false           — no access
+```
+
+### Custom Endpoint Authorization
+
+Every custom endpoint MUST check permissions before executing logic:
+
+```typescript
+// ✅ REQUIRED pattern for all custom endpoints
+handler: async (req) => {
+  if (!req.user) {
+    return Response.json({ message: 'Unauthorized' }, { status: 401 });
+  }
+  
+  const hasAccess = setAccessControl(req.user, 'payrollRecords:generate');
+  if (!hasAccess) {
+    return Response.json({ message: 'Forbidden' }, { status: 403 });
+  }
+  
+  // ... business logic
+}
+```
+
+### Field-Level Access (Approve Pattern)
+
+For approvable collections (leaveRequests, attendanceCorrectionRequests, payrollRecords):
+
+```typescript
+// Fields editable by approvers (status, rejectionReason):
+access: {
+  update: ({ req }) =>
+    setAccessControl(req.user, '{slug}:update') ||
+    setAccessControl(req.user, '{slug}:approve'),
+}
+
+// Fields NOT editable by approvers (startDate, amount, etc.):
+access: {
+  update: ({ req }) => setAccessControl(req.user, '{slug}:update'),
+}
+```
+
+## 🪝 Hook Rules
+
+### Always Pass `req`
+
+```typescript
+// ❌ BREAKS TRANSACTIONS
+await req.payload.create({ collection: 'notifications', data: { ... } });
+
+// ✅ ATOMIC — same transaction
+await req.payload.create({ collection: 'notifications', data: { ... }, req });
+```
+
+### Always Use Context Flags
+
+Any hook that calls `payload.update()` on the same collection MUST use context:
+
+```typescript
+afterChange: [
+  async ({ doc, req, context }) => {
+    if (context.skipHooks) return;
+
+    await req.payload.update({
+      collection: 'same-collection',
+      id: doc.id,
+      data: { computed: value },
+      context: { skipHooks: true },
+      req,
+    });
+  },
+],
+```
+
+### Hook File Organization
+
+- One file per lifecycle event: `beforeChange.ts`, `afterChange.ts`
+- Place in `collections/{CollectionName}/hooks/`
+- Export a single named function matching the event
+
+```typescript
+// collections/LeaveRequests/hooks/beforeChange.ts
+import type { CollectionBeforeChangeHook } from 'payload';
+
+export const leaveRequestBeforeChange: CollectionBeforeChangeHook = async ({
+  data, req, operation, originalDoc,
+}) => {
+  // ... logic
+  return data;
+};
+```
+
+### Employee ID Lookup
+
+When a hook needs the employee ID for the current user:
+
+```typescript
+import { getEmployeeId } from '@/utils/getEmployeeId';
+
+// This caches the result in req.context.employeeId
+const employeeId = await getEmployeeId(req);
+```
+
+## 📡 Endpoint Rules
+
+### File Location
+
+All custom endpoints go in `src/endpoints/{module}/{endpointName}.ts`:
+```
+endpoints/
+  attendance/punchIn.ts
+  employees/me.ts
+  payroll/generate.ts
+```
+
+### Endpoint Structure
+
+```typescript
+import type { Endpoint } from 'payload';
+import { setAccessControl } from '@/utils/setAccessControl';
+
+export const myEndpoint: Endpoint = {
+  path: '/my-endpoint',
+  method: 'get',
+  handler: async (req) => {
+    // 1. Auth check
+    if (!req.user) {
+      return Response.json({ message: 'Unauthorized' }, { status: 401 });
+    }
+
+    // 2. Permission check
+    const hasAccess = setAccessControl(req.user, 'collection:action');
+    if (!hasAccess) {
+      return Response.json({ message: 'Forbidden' }, { status: 403 });
+    }
+
+    // 3. Parse input
+    const body = await req.json(); // for POST/PATCH
+    const url = new URL(req.url);
+    const param = url.searchParams.get('param');
+
+    // 4. Business logic (always use req.payload, pass req)
+    const result = await req.payload.find({
+      collection: 'my-collection',
+      where: { ... },
+      req,
+    });
+
+    // 5. Return response
+    return Response.json(result);
+  },
+};
+```
+
+### Response Format
+
+```typescript
+// Success
+return Response.json({ data }, { status: 200 });
+
+// Created
+return Response.json({ data }, { status: 201 });
+
+// Error
+return Response.json({ message: 'Description', errors: [] }, { status: 400 });
+```
+
+## 🏗️ Collection Rules
+
+### modifyCollection() Handles These — Do NOT Add Manually
+
+`modifyCollection()` in `CollectionList.ts` auto-injects:
+- `createdBy` field (relationship → users)
+- `updatedBy` field (relationship → users)  
+- `access` object (all 7 standard actions via setAccessControl)
+- `beforeChange` hook to set `createdBy`/`updatedBy` from `req.user`
+
+**Never add these fields to your collection definition.**
+
+### Naming Conventions
+
+| Item | Convention | Example |
+|---|---|---|
+| Collection file | PascalCase folder or file | `Employees/index.ts` or `Holidays.ts` |
+| Collection slug | camelCase | `attendanceLogs`, `leaveRequests` |
+| Field name | camelCase | `firstName`, `paymentMode` |
+| Hook file | camelCase matching event | `beforeChange.ts`, `afterChange.ts` |
+| Endpoint file | camelCase | `punchIn.ts`, `myBalance.ts` |
+| Utility file | camelCase | `getEmployeeId.ts`, `geoUtils.ts` |
+| Interface name | PascalCase | `Employee`, `AttendanceLog` |
+
+### Auto-Generated Codes
+
+Use `autoCode.ts` utility for sequential codes:
+
+```typescript
+import { generateAutoCode } from '@/utils/autoCode';
+
+// Generates: ADF-001, ADF-002, ...
+const code = await generateAutoCode(req.payload, 'employees', 'employeeCode', 'ADF');
+```
+
+Collections with auto-codes: `employees` (ADF-), `projects` (PRJ-), `invoices` (INV-)
+
+## ⛔ Forbidden Actions
+
+1. **Do NOT install packages not in `docs/in-scope/libraries.md`** without explicit approval
+2. **Do NOT use `require()`** — this is an ESM project (`"type": "module"`)
+3. **Do NOT use `getPayload()`** in hooks — use `req.payload` (already available)
+4. **Do NOT use `setTimeout`/`setImmediate`** in hooks — breaks transaction context
+5. **Do NOT hardcode role names** — always use `setAccessControl()` permission checks
+6. **Do NOT delete existing code** in `setAccessControl.ts`, `setOnInit.ts`, `CollectionList.ts` — only extend
+7. **Do NOT skip verification gates** — run `tsc --noEmit` after every step
+8. **Do NOT add a `createdBy` field** to any collection — `modifyCollection()` handles it
+
+## ✅ Required Actions After Changes
+
+| Change Type | Required Action |
+|---|---|
+| Created/modified a collection | `pnpm run generate:types` |
+| Created/modified a component | `pnpm run generate:importmap` |
+| Any code change | `tsc --noEmit` (must pass with zero errors) |
+| Completed a workflow step | Run the verification gate from `workflow.md` |
+| Added a new collection | Add slug to `baseCollectionList` in `const.ts` |
+| Created/modified a custom endpoint | Update `src/swagger/customEndpoints.ts` with OpenAPI spec |
+
+## 📋 Swagger / API Documentation Rules
+
+### Auto-Documented (No Action Needed)
+
+`payload-oapi` plugin auto-generates OpenAPI docs for:
+- All collection CRUD endpoints (GET, POST, PATCH, DELETE)
+- All global endpoints
+- Auth endpoints (login, logout, me)
+
+### Manual Documentation Required
+
+For every **custom endpoint** (anything in `src/endpoints/`), you MUST add an OpenAPI spec entry to `src/swagger/customEndpoints.ts`.
+
+```typescript
+// After creating endpoints/attendance/punchIn.ts, ALSO add to swagger:
+'/api/attendance/punch-in': {
+  post: {
+    tags: ['Attendance'],
+    summary: 'Punch in for current shift',
+    security: [{ cookieAuth: [] }],
+    requestBody: { /* from detailed_spec.md interfaces */ },
+    responses: {
+      '200': { /* success response schema */ },
+      '401': { description: 'Unauthorized' },
+      '403': { description: 'Forbidden' },
+    },
+  },
+},
+```
+
+### Rules
+
+1. **Every custom endpoint MUST have a Swagger entry** — no undocumented APIs
+2. **Use request/response interfaces from `detailed_spec.md`** as the schema source
+3. **Tag by module**: `Attendance`, `Employees`, `Leaves`, `Shifts`, `Payroll`, `Tasks`, `Projects`, `Invoices`, `Reports`, `Accounting`
+4. **Include all response codes**: 200, 201, 400, 401, 403, 404 as applicable
+5. **Verify Swagger UI** after adding: check at `http://localhost:3000/api/docs`
+6. See `docs/in-scope/swagger_strategy.md` for full setup details
+
+## 🔄 Development Workflow
+
+Follow `docs/in-scope/workflow.md` strictly:
+1. Build in the defined step order (Step 0 → 1 → 2 → ... → 8)
+2. Never skip verification gates
+3. One git commit per step
+4. Consult `detailed_spec.md` for exact interfaces before writing code
+5. Consult `api_plan.md` for endpoint request/response shapes
+6. After creating endpoints, update Swagger spec in `src/swagger/customEndpoints.ts`
+
