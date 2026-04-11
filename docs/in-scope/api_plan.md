@@ -53,6 +53,12 @@ beforeChange:
   - Validate: check leaveBalance.remaining >= totalDays, else throw error
   - Validate: endDate >= startDate
 
+  [G15] beforeChange (status → 'cancelled'):
+  - If previous status was 'pending' → allow freely
+  - If previous status was 'approved':
+    a. If startDate > today → allow
+    b. If startDate <= today → block with error (unless user has 'leaveRequests:update' permission)
+
 afterChange (status → 'approved'):
   1. Deduct from leaveBalances: used += totalDays, remaining -= totalDays
   2. Create attendanceLogs entries for each date in range, status = 'on-leave'
@@ -61,9 +67,11 @@ afterChange (status → 'approved'):
 afterChange (status → 'rejected'):
   1. Create notification → employee: "Leave request rejected: [rejectionReason]"
 
-afterChange (status → 'cancelled' by employee):
+afterChange (status → 'cancelled'):
   1. If was previously approved → restore leaveBalance days
-  2. Delete/update related attendanceLogs entries back to 'absent'
+  2. [G15] Only update attendanceLogs where status = 'on-leave' AND shiftEntries is empty
+     (never touch logs with real punch data)
+  3. Set those empty logs back to status = 'absent'
 ```
 
 #### `loanTransactions` Hooks
@@ -108,8 +116,9 @@ beforeChange (create):
 **Purpose:** Employee punches in for a shift from mobile.
 
 ```
-Body: { latitude?, longitude? }
+Body: { latitude?, longitude?, deviceTime? }
 Auth: Required (employee session)
+Permission: 'attendanceLogs:createOwn'
 
 Logic:
   1. Get logged-in user → find employee record
@@ -117,13 +126,23 @@ Logic:
   3. Check if attendanceLogs exists for (employee, today)
      - If NO → create new log with shiftEntries[0].punchIn = now
      - If YES → push new entry to shiftEntries[] (multiple shifts)
-  4. Geofencing check (if mode = 'enforce'):
-     - Compare GPS with employee.allowedLocations radii
-     - Return 403 if outside all allowed locations
-  5. Store punchInLocation (lat, lng, reverse-geocoded address)
-  6. Set log.status = 'present'
+  4. [G11] If deviceTime provided → store as punchInDeviceTime
+  5. [G12] Geofencing check:
+     - Fetch companySettings.geofencingMode
+     - If 'off' → skip, set isWithinGeofence = null
+     - If 'track-only':
+       - Compare GPS with employee.allowedLocations radii
+       - Set isWithinGeofence = true/false
+       - If false → create notification to admin
+       - Punch is still recorded (no block)
+     - If 'enforce':
+       - Compare GPS with employee.allowedLocations radii
+       - Return 403 if outside all allowed locations
+       - Set isWithinGeofence = true
+  6. Store punchInLocation (lat, lng, reverse-geocoded address)
+  7. Set log.status = 'present'
 
-Returns: { attendanceLogId, shiftEntryIndex, punchInTime }
+Returns: { attendanceLogId, shiftEntryIndex, punchInTime, isWithinGeofence }
 ```
 
 #### `POST /api/attendance/punch-out`
@@ -209,24 +228,28 @@ Returns: { present: 12, absent: 3, onLeave: 2, late: 5, employees: [...] }
 ```
 Body: { payrollPeriodId, employeeIds? } (empty = all active employees)
 Auth: Admin only
+Permission: 'payrollRecords:generate'
 
 Logic:
   1. Fetch payrollPeriod (startDate, endDate)
-  2. Fetch companySettings (pfEnabled, pfPercents, defaultSalaryComponents)
+  2. Fetch companySettings (pfEnabled, pfPercents, defaultSalaryComponents, overtimeRateMultiplier)
   3. For each active employee:
      a. Count attendanceLogs in period → workingDays, presentDays, leaveDays, absentDays
-     b. Get employee salaryComponents (merge company defaults + per-employee overrides)
-     c. Compute earnings:
+     b. Sum overtimeMinutes from attendanceLogs → overtimeHours
+     c. Get employee salaryComponents (merge company defaults + per-employee overrides)
+     d. Compute earnings:
         - Basic = salary.base * (presentDays + leaveDays) / workingDays
         - HRA, TA etc = fixed or % of Basic
         - Bonus = fixed amount if applicable
-     d. Compute deductions:
+        - [G17] Overtime = (salary.base / workingDays / workingHoursPerDay) × overtimeHours × overtimeRateMultiplier
+          If overtimePay > 0 → add to earnings[] as { component: 'Overtime', amount }
+     e. Compute deductions:
         - PF Employee = 12% of Basic (if > pfApplicableAbove threshold)
         - PF Employer = 12% of Basic (goes in payslip as info)
         - TDS = configured amount or %
         - loanDeduction = sum active EMI loans
-     e. Compute grossPay, totalDeductions, netPay
-     f. Create payrollRecord (status: 'draft')
+     f. Compute grossPay, totalDeductions, netPay
+     g. Create payrollRecord (status: 'draft')
   4. Update payrollPeriod.status = 'processing'
 
 Returns: { generated: 28, payrollPeriodId }
@@ -569,56 +592,30 @@ Returns:
 
 ---
 
-## Cross-Cutting — Access Control
+## Cross-Cutting — Access Control (Dynamic RBAC)
 
-> Every collection has an `access` property. Below is the pattern.
+> **All access control is handled by the existing dynamic RBAC system.** See the "RBAC Integration Strategy" section in `implementation_plan.md` for full details.
+>
+> No hardcoded `isAdmin()` checks — all access is permission-based via `setAccessControl(req.user, '{slug}:{action}')`.
 
-```typescript
-// Pattern: Employee sees only own records, Admin sees all
-const employeeOnlyAccess = {
-  read: ({ req }) => {
-    if (isAdmin(req.user)) return true;
-    const employeeId = getEmployeeId(req.user); // lookup employees by user ID
-    return { employee: { equals: employeeId } };
-  },
-  create: ({ req }) => isAdminOrSelf(req.user),
-  update: ({ req }) => isAdmin(req.user), // only admin can update
-  delete: () => false, // no one deletes (soft delete via status)
-};
+**How it works:**
+- `modifyCollection()` auto-applies `access.{action}` to every collection, calling `setAccessControl(req.user, '{slug}:{action}')`
+- `setAccessControl()` checks the user's roles → permissions:
+  1. Has `{slug}:read`? → return `true` (full access)
+  2. Has `{slug}:readOwn`? → return query constraint `{ employee: { equals: employeeId } }` (own data only)
+  3. Has `{slug}:approve`? → allowed for `update` action, field-level access restricts editable fields
+  4. None? → return `false`
 
-// Collections using this pattern:
-// attendanceLogs, leaveRequests, leaveBalances,
-// payrollRecords, loanTransactions, attendanceCorrectionRequests
-```
+**Collection access patterns (all via RBAC permissions):**
 
-```typescript
-// Admin-only collections (HR master data)
-const adminOnly = {
-  read: ({ req }) => isAdmin(req.user),
-  create: ({ req }) => isAdmin(req.user),
-  update: ({ req }) => isAdmin(req.user),
-  delete: () => false,
-};
-// Collections: departments, designations, locations, shifts,
-//   employeeShiftAssignments, leaveTypes, payrollPeriods,
-//   invoices, invoiceItems, payments, expenses, expenseCategories
-```
-
-```typescript
-// Tasks: assignees can read+update their own, admin can do all
-const taskAccess = {
-  read: ({ req }) => {
-    if (isAdmin(req.user)) return true;
-    return { assignedTo: { contains: getEmployeeId(req.user) } };
-  },
-  update: ({ req }) => {
-    if (isAdmin(req.user)) return true;
-    // Employee can only update status/progressPercent/completionProof
-    // Field-level access control locks other fields
-    return { assignedTo: { contains: getEmployeeId(req.user) } };
-  },
-};
-```
+| Pattern | Collections | Permissions needed |
+|---|---|---|
+| Admin full CRUD | departments, designations, locations, shifts, employeeShiftAssignments, leaveTypes, payrollPeriods, expenseCategories | `{slug}:read`, `{slug}:create`, `{slug}:update` |
+| Admin full + Employee own | attendanceLogs, leaveRequests, leaveBalances, payrollRecords, loans, loanTransactions, attendanceCorrectionRequests | Admin: `{slug}:read` / Employee: `{slug}:readOwn` |
+| Task access (assigned) | tasks | Admin: `tasks:read` / Employee: `tasks:readOwn` (uses `assignedTo contains`) |
+| Approve pattern | leaveRequests, attendanceCorrectionRequests, payrollRecords | `{slug}:approve` — allows status change only, field-level access locks other fields |
+| Everyone reads | holidays | `holidays:read` assigned to all roles |
+| Custom endpoints | payroll generate, reports, etc. | Checked via `setAccessControl()` directly in handler |
 
 ---
 
@@ -629,17 +626,18 @@ const taskAccess = {
 | `employees` | `employeeCode` | `beforeChange` (create) | Query MAX code → parse number → increment → pad to 3 digits |
 | `projects` | `code` | `beforeChange` (create) | Query MAX `PRJ-XXX` → increment |
 | `invoices` | `invoiceNumber` | `beforeChange` (create) | Read `companySettings.invoicePrefix` → query MAX → increment |
-| `tasks` | `createdBy` | `beforeChange` (create) | Set from `req.user.id` |
+| `tasks` | `createdBy` | — | **[G19]** Handled by `modifyCollection()` — do NOT add to tasks definition |
 | `taskComments` | `author` | `beforeChange` (create) | Set from `req.user.id` |
 
 ---
 
 ## API Endpoint Summary
 
-| Method | Endpoint | Auth | Purpose |
+| Method | Endpoint | Auth / Permission | Purpose |
 |---|---|---|---|
 | **Employee Self-Service** | | | |
 | GET | `/api/employees/me` | Employee | Own full profile on app load |
+| GET | `/api/employees/:id/live-status` | Admin or self | **[G13]** Real-time punch state |
 | GET | `/api/attendance/my-today` | Employee | Own today punch status |
 | GET | `/api/attendance/my-history` | Employee | Own attendance history by month/range |
 | GET | `/api/leaves/my-balance` | Employee | Leave quota remaining per type |
@@ -647,20 +645,25 @@ const taskAccess = {
 | GET | `/api/shifts/my-shift` | Employee | Currently active shift assignment |
 | GET | `/api/tasks/my-tasks` | Employee | Own task list with filters |
 | **Attendance** | | | |
-| POST | `/api/attendance/punch-in` | Employee | Punch in (geofence check) |
-| POST | `/api/attendance/punch-out` | Employee | Punch out + compute minutes |
-| POST | `/api/attendance/break-start` | Employee | Start break |
-| POST | `/api/attendance/break-end` | Employee | End break + compute duration |
-| GET | `/api/attendance/dashboard` | Admin | Daily overview all employees |
+| POST | `/api/attendance/punch-in` | `attendanceLogs:createOwn` | Punch in (geofence check) |
+| POST | `/api/attendance/punch-out` | `attendanceLogs:updateOwn` | Punch out + compute minutes |
+| POST | `/api/attendance/break-start` | `attendanceLogs:updateOwn` | Start break |
+| POST | `/api/attendance/break-end` | `attendanceLogs:updateOwn` | End break + compute duration |
+| GET | `/api/attendance/dashboard` | `attendanceLogs:read` | Daily overview all employees |
+| GET | `/api/attendance/dashboard-by-location` | `attendanceLogs:read` | **[G14]** Multi-location breakdown |
 | **Payroll** | | | |
-| POST | `/api/payroll/generate` | Admin | Bulk payroll generation |
-| POST | `/api/payroll/initialize-leave-balances` | Admin | Year-start leave setup |
+| POST | `/api/payroll/generate` | `payrollRecords:generate` | Bulk payroll generation |
+| POST | `/api/payroll/initialize-leave-balances` | `leaveBalances:create` | Year-start leave setup |
 | **Projects & Tasks** | | | |
-| POST | `/api/tasks/:id/complete` | Employee/Admin | Complete + geotagging proof |
-| GET | `/api/projects/:id/overview` | Admin/PM | Project health dashboard |
+| POST | `/api/tasks/:id/complete` | `tasks:updateOwn` | Complete + geotagging proof |
+| GET | `/api/projects/:id/overview` | `projects:read` | Project health dashboard |
 | **Billing & Accounting** | | | |
-| POST | `/api/invoices/:id/mark-sent` | Admin | Mark invoice as sent |
-| GET | `/api/accounting/pl-summary` | Admin | P&L summary report |
+| POST | `/api/invoices/:id/mark-sent` | `invoices:update` | Mark invoice as sent |
+| GET | `/api/accounting/pl-summary` | `reports:plSummary` | P&L summary report |
+| **Reports [G16]** | | | |
+| GET | `/api/reports/attendance-summary` | `reports:attendanceSummary` | Dept/designation attendance report |
+| GET | `/api/reports/payroll-summary` | `reports:payrollSummary` | Dept/designation payroll report |
+| GET | `/api/reports/organization-overview` | `reports:organizationOverview` | Org-wide KPIs |
 | **System** | | | |
 | POST | `/api/payload-jobs/run` | Internal (cron) | Trigger scheduled jobs |
 
@@ -673,8 +676,9 @@ const taskAccess = {
 ```
 Mobile Employee Flow:
   App Load    → GET /api/employees/me              (profile, shift, allowedLocations)
+  Live Status → GET /api/employees/:id/live-status [G13] (real-time punch state)
   Home Screen → GET /api/attendance/my-today       (current punch state)
-  Punch In    → POST /api/attendance/punch-in      (geofence validated)
+  Punch In    → POST /api/attendance/punch-in      (geofence validated, deviceTime sent)
   Break Start → POST /api/attendance/break-start
   Break End   → POST /api/attendance/break-end
   Punch Out   → POST /api/attendance/punch-out
@@ -682,13 +686,17 @@ Mobile Employee Flow:
   My Shift    → GET /api/shifts/my-shift           (timing, working days, grace)
   Leave Tab   → GET /api/leaves/my-balance         (leave quota)
               → GET /api/leaves/my-requests        (request history)
+  Cancel Leave→ PATCH /api/leave-requests/:id      [G15] { status: 'cancelled' } (validated)
   Apply Leave → POST /api/leave-requests           (standard Payload REST)
   Correction  → POST /api/attendance-correction-requests  (standard Payload REST)
   My Tasks    → GET /api/tasks/my-tasks            (?status=in-progress)
   Complete    → POST /api/tasks/:id/complete       (with GPS + photos)
+  Holidays    → GET /api/holidays                  [G21] (?where[year][equals]=2025)
 
 Admin Flow (Payload Admin Panel + custom dashboards):
-  Attendance  → GET /api/attendance/dashboard      (?date=today&departmentId=xxx)
+  Attendance  → GET /api/attendance/dashboard               (?date=today&departmentId=xxx)
+  By Location → GET /api/attendance/dashboard-by-location   [G14] (?date=today)
+  Emp. Status → GET /api/employees/:id/live-status          [G13]
   Payroll     → POST /api/payroll/generate
   Approve Leave   → PATCH /api/leave-requests/:id            { status: 'approved' }
   Approve Correction → PATCH /api/attendance-correction-requests/:id { status: 'approved' }
@@ -698,4 +706,7 @@ Admin Flow (Payload Admin Panel + custom dashboards):
   P&L         → GET /api/accounting/pl-summary     (?fromDate=...&toDate=...)
   Project View → GET /api/projects/:id/overview
   Year Init   → POST /api/payroll/initialize-leave-balances  { year: 2025 }
+  Reports     → GET /api/reports/attendance-summary          [G16] (?groupBy=department)
+              → GET /api/reports/payroll-summary             [G16] (?groupBy=department)
+              → GET /api/reports/organization-overview       [G16]
 ```

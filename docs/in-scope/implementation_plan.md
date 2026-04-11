@@ -37,6 +37,184 @@
 | G7 | Geotagging proof | `completionProof` group on `tasks` |
 | G8 | Recurring task automation | `recurringEndDate`, `lastGeneratedAt`, `sourceTask` on tasks |
 | G9 | Expense categories | New `expenseCategories` collection |
+| G10 | RBAC Integration | Extend existing dynamic permission system (see RBAC section below) |
+| G11 | Offline Punch Sync | Backend supports `deviceTime` field; offline sync is frontend concern (Phase 2) |
+| G12 | Geofence Track-Only Mode | `isWithinGeofence` flag on `shiftEntries[]` + admin notification |
+| G13 | Employee Live Status | New endpoint `GET /api/employees/:id/live-status` |
+| G14 | Multi-Location Dashboard | New endpoint `GET /api/attendance/dashboard-by-location` |
+| G15 | Leave Cancellation Rules | Validation rules in `leaveRequests` `beforeChange` hook |
+| G16 | Report Endpoints | 3 new report endpoints for department/designation/org-wise views |
+| G17 | Overtime Pay | `overtimeRateMultiplier` in `companySettings` + payroll generation logic |
+| G18 | Globals Config | Add `globals: [CompanySettings]` to `payload.config.ts` |
+| G19 | `createdBy` Conflict | Tasks collection skips `createdBy` — already added by `modifyCollection()` |
+| G20 | Soft-Delete Strategy | Collections with `status` use status-based archival; others allow hard delete via RBAC |
+| G21 | Holidays API | `holidays:read` permission for all authenticated users |
+
+---
+
+## RBAC Integration Strategy (Gap C3 — Resolved ✅)
+
+> The existing codebase has a **dynamic RBAC** system: `setOnInit.ts` auto-generates `{slug}:{action}` permissions for every collection, stores them in the `permissions` collection, assigns them to `roles`, and `setAccessControl.ts` checks them at runtime. The ERP extends this same system — no new architecture needed.
+
+### How It Works Today
+
+- `const.ts` → `baseCollectionList` (all collections) + `actions` array (`admin`, `create`, `delete`, `read`, `readVersions`, `unlock`, `update`)
+- `setOnInit.ts` → generates permission records for every `{slug}:{action}` combo on server start
+- `CollectionList.ts` → `modifyCollection()` applies `access.{action}` to every collection, calling `setAccessControl(req.user, '{slug}:{action}')`
+- `setAccessControl.ts` → checks if user's roles contain the required permission → returns `true` or `false`
+
+### What Changes for ERP
+
+#### 1. `const.ts` — Add new collections + custom actions + ownership map
+
+```typescript
+// Standard Payload access keys (unchanged)
+export const actions = [
+  'admin', 'create', 'delete', 'read', 'readVersions', 'unlock', 'update',
+] as const;
+
+// NEW: Extended permissions (not Payload access keys — checked internally by setAccessControl)
+export const customActions = [
+  'readOwn',      // Employee sees only their own records
+  'createOwn',    // Employee creates their own records (punch-in, leave request)
+  'updateOwn',    // Employee updates their own records (task progress)
+  'approve',      // Manager/Admin approves (leaves, corrections, payroll)
+] as const;
+
+// NEW: Maps collection slug → field that ties a record to logged-in user
+export const ownershipField: Record<string, { field: string; through: 'employee' | 'user' }> = {
+  // Filter by employee ID (need user → employee lookup first)
+  'attendanceLogs':                { field: 'employee',   through: 'employee' },
+  'leaveRequests':                 { field: 'employee',   through: 'employee' },
+  'leaveBalances':                 { field: 'employee',   through: 'employee' },
+  'payrollRecords':                { field: 'employee',   through: 'employee' },
+  'loans':                         { field: 'employee',   through: 'employee' },
+  'loanTransactions':              { field: 'employee',   through: 'employee' },
+  'attendanceCorrectionRequests':  { field: 'employee',   through: 'employee' },
+  'timeEntries':                   { field: 'employee',   through: 'employee' },
+  'tasks':                         { field: 'assignedTo', through: 'employee' }, // hasMany → uses 'contains'
+  // Filter by user ID directly (no lookup needed)
+  'notifications':                 { field: 'recipient',  through: 'user' },
+  'taskComments':                  { field: 'author',     through: 'user' },
+  'employees':                     { field: 'user',       through: 'user' },
+};
+
+// baseCollectionList → add ALL 28+ new collections here
+```
+
+#### 2. `setOnInit.ts` — Generate permissions for both standard + custom actions
+
+```
+Loop 1 (existing): collections × actions      → "attendanceLogs:read", "leaveRequests:create", ...
+Loop 2 (new):      collections × customActions → "attendanceLogs:readOwn", "leaveRequests:approve", ...
+```
+
+All permissions are stored in the `permissions` collection and can be assigned to roles via the admin UI.
+
+#### 3. `setAccessControl.ts` — Return query constraints for "Own" permissions
+
+```typescript
+// Simplified logic for the "read" action:
+function setAccessControl(user, requiredPermission) {
+  // requiredPermission = "attendanceLogs:read"
+  const [slug, action] = requiredPermission.split(':');
+
+  // 1. FULL access? (admin/HR)
+  if (userHasPermission(user, requiredPermission)) return true;
+
+  // 2. OWN access? (employee) — return WHERE clause
+  if (action === 'read' && userHasPermission(user, `${slug}:readOwn`)) {
+    const ownership = ownershipField[slug];
+    const id = ownership.through === 'user' ? user.id : getEmployeeId(user);
+    // Single relation → equals, multi relation (tasks.assignedTo) → contains
+    return { [ownership.field]: { equals: id } };
+  }
+
+  // 3. APPROVE fallback for "update" action
+  if (action === 'update' && userHasPermission(user, `${slug}:approve`)) {
+    return true; // allowed through — field-level access restricts which fields
+  }
+
+  return false;
+}
+```
+
+#### 4. `modifyCollection()` — No change
+
+It still maps only the 7 standard `actions` to Payload's `access` property. The `customActions` are checked **internally** by `setAccessControl` when Payload calls `access.read()` or `access.update()`.
+
+#### 5. Approve permissions — Field-level access control
+
+`approve` permission allows the `update` call through, but **field-level access** restricts what can be changed:
+
+```typescript
+// Example: leaveRequests collection
+{
+  name: 'status',
+  type: 'select',
+  access: {
+    update: ({ req }) =>
+      setAccessControl(req.user, 'leaveRequests:update') ||
+      setAccessControl(req.user, 'leaveRequests:approve'),
+  },
+},
+{
+  name: 'startDate',
+  type: 'date',
+  access: {
+    // Only full update permission — approver CANNOT change dates
+    update: ({ req }) => setAccessControl(req.user, 'leaveRequests:update'),
+  },
+},
+```
+
+| Role | `leaveRequests:update` | `leaveRequests:approve` | Can change `status`? | Can change `startDate`? |
+|---|---|---|---|---|
+| Admin | ✅ | ✅ | ✅ | ✅ |
+| Manager | ❌ | ✅ | ✅ | ❌ |
+| Employee | ❌ | ❌ | ❌ | ❌ |
+
+Same pattern applies to: `attendanceCorrectionRequests:approve`, `payrollRecords:approve`
+
+#### 6. Custom endpoint permissions
+
+Non-CRUD endpoints (payroll generate, attendance punch, reports) check permissions directly:
+
+```typescript
+// POST /api/payroll/generate
+handler: async (req) => {
+  if (!setAccessControl(req.user, 'payrollRecords:generate')) {
+    throw new APIError('Unauthorized', 401);
+  }
+  // ... business logic
+}
+```
+
+These permissions (`generate`, `punchIn`, etc.) are added to `customActions` and auto-seeded by `setOnInit`.
+
+### Role Templates (Seeded via setOnInit or admin UI)
+
+| Role | Standard Permissions | Custom Permissions |
+|---|---|---|
+| **Super Admin** | ALL `{slug}:{action}` | ALL `{slug}:{customAction}` |
+| **HR Manager** | `employees:*`, `attendance*:*`, `leave*:*`, `payroll*:*`, `shifts:*`, `departments:*` | `leaveRequests:approve`, `attendanceCorrectionRequests:approve`, `payrollRecords:approve` |
+| **Project Manager** | `projects:*`, `tasks:*`, `milestones:*`, `clients:*`, `timeEntries:read` | `tasks:readOwn`, `timeEntries:readOwn` |
+| **Accountant** | `invoices:*`, `payments:*`, `expenses:*`, `expenseCategories:*` | — |
+| **Employee** | — (no full CRUD on anything) | `attendanceLogs:readOwn`, `attendanceLogs:createOwn`, `leaveRequests:readOwn`, `leaveRequests:createOwn`, `payrollRecords:readOwn`, `tasks:readOwn`, `tasks:updateOwn`, `notifications:readOwn` |
+
+### User → Employee Lookup
+
+Most `readOwn` permissions filter by `employee` field, but `req.user` is a `users` record. `setAccessControl` resolves this:
+
+- If `ownershipField[slug].through === 'user'` → use `req.user.id` directly
+- If `ownershipField[slug].through === 'employee'` → query `employees` where `user = req.user.id` → use `employee.id`
+- Cache the employee ID in `req.context.employeeId` to avoid repeated lookups within one request
+
+### Query Operator Note
+
+- **Single relationships** (`attendanceLogs.employee`) → use `{ equals: id }`
+- **Multi relationships** (`tasks.assignedTo`) → use `{ contains: id }`
+- The `ownershipField` config or the collection field definition itself determines which operator to use
 
 ---
 
@@ -184,8 +362,10 @@
 | `overtimeMinutes` | Number | ❌ | Auto-computed across all shifts |
 | **shiftEntries array** | | ❌ | **[Gap 3 Fix]** One entry per shift worked that day |
 | `shiftEntries[].shift` | Relationship → `shifts` | ❌ | Which shift template |
-| `shiftEntries[].punchIn` | Date (datetime) | ✅ | |
+| `shiftEntries[].punchIn` | Date (datetime) | ✅ | Server time |
+| `shiftEntries[].punchInDeviceTime` | Date (datetime) | ❌ | **[G11]** Client device time (for offline sync) |
 | `shiftEntries[].punchOut` | Date (datetime) | ❌ | Null = still clocked in |
+| `shiftEntries[].isWithinGeofence` | Checkbox | ❌ | **[G12]** Auto-computed at punch-in. `false` if outside allowed locations |
 | `shiftEntries[].punchInLocation.latitude` | Number | ❌ | GPS at punch-in |
 | `shiftEntries[].punchInLocation.longitude` | Number | ❌ | |
 | `shiftEntries[].punchInLocation.address` | Text | ❌ | Reverse geocoded |
@@ -197,7 +377,8 @@
 | `notes` | Textarea | ❌ | Admin notes |
 
 > **Unique constraint:** `(employee, date)` — exactly one log per employee per day.  
-> **Hook:** `beforeChange` auto-computes `totalMinutes`, `overtimeMinutes` by summing all `shiftEntries[].netMinutes`.
+> **Hook:** `beforeChange` auto-computes `totalMinutes`, `overtimeMinutes` by summing all `shiftEntries[].netMinutes`.  
+> **Hook — Geofence [G12]:** `beforeChange` on punch-in: if `geofencingMode = 'track-only'` and employee is outside all `allowedLocations` radii → set `isWithinGeofence = false` + create notification to admin. If `geofencingMode = 'enforce'` → throw error 403.
 
 ---
 
@@ -615,6 +796,7 @@
 | **Attendance** | `workingHoursPerDay` | Number | 8 | |
 | | `geofencingMode` | Select | `track-only` | `off` \| `track-only` \| `enforce` |
 | **Payroll** | `payrollCycleDay` | Number | 30 | Day of month payroll is run |
+| | `overtimeRateMultiplier` | Number | 1.5 | **[G17]** e.g. 1.5 = 1.5× base hourly rate |
 | | `pfEnabled` | Checkbox | true | |
 | | `pfEmployeePercent` | Number | 12 | |
 | | `pfEmployerPercent` | Number | 12 | |
@@ -668,7 +850,193 @@
 | 26 | `expenseCategories` | Accounting | 🆕 Gap 9 |
 | 27 | `expenses` | Accounting | 🆕 Gap 5 |
 | 28 | `notifications` | Both | — |
-| G1 | `companySettings` (Global) | All | — |
+| G1 | `companySettings` (Global) | All | **[G18]** Must add `globals: [CompanySettings]` to `payload.config.ts` |
 
 **Total: 28 collections + 1 Global**  
 *(4 existing: users, roles, permissions, media — not counted above)*
+
+---
+
+## Gap Fixes — Additional Details
+
+### G11: Offline Punch Sync (was Gap C1)
+
+> This is primarily a **frontend concern**. The backend only needs to accept an optional `deviceTime` field.
+
+**Backend support:**
+- `shiftEntries[].punchInDeviceTime` — optional field, stores the client's local time when they punched in
+- `shiftEntries[].punchIn` — always set by server (`Date.now()`) as source of truth
+- If frontend sends `deviceTime` and it differs from server time by > 5 minutes, store it for admin review
+- **Frontend (Phase 2):** Implement local-storage queue for offline punches, sync when connectivity returns
+
+---
+
+### G12: Geofence Track-Only Mode (was Gap C2)
+
+**Logic in `POST /api/attendance/punch-in`:**
+```
+1. Get companySettings.geofencingMode
+2. If 'off' → skip all geo checks, set isWithinGeofence = null
+3. If 'track-only':
+   - Compare GPS with employee.allowedLocations radii
+   - Set isWithinGeofence = true/false
+   - If false → create notification to admin: "[Employee] punched in outside allowed location"
+   - Punch is still recorded (no block)
+4. If 'enforce':
+   - Compare GPS with employee.allowedLocations radii
+   - If outside → throw 403 "You are outside your allowed location"
+   - If inside → set isWithinGeofence = true, proceed
+```
+
+---
+
+### G13: Employee Live Status Endpoint (was Gap M1)
+
+```
+GET /api/employees/:id/live-status
+Auth: Admin or self (employee viewing own status)
+
+Logic:
+  1. Fetch today's attendanceLogs for employee
+  2. If no log → { status: 'not-punched-in' }
+  3. If log exists, check latest shiftEntry:
+     - punchOut is null AND no open break → { status: 'working', since: punchIn }
+     - punchOut is null AND open break (breakEnd is null) → { status: 'on-break', since: breakStart }
+     - punchOut is set → { status: 'punched-out', totalMinutes }
+  4. Include: currentShift name, location (if available)
+
+Returns: { status, since?, currentShift?, location?, totalMinutesToday }
+```
+
+---
+
+### G14: Multi-Location Attendance Dashboard (was Gap M2)
+
+```
+GET /api/attendance/dashboard-by-location?date=2025-04-06
+Auth: Admin only
+
+Logic:
+  1. Fetch all attendanceLogs for date
+  2. For each log, determine location from shiftEntries[0].punchInLocation
+     or from employee.allowedLocations[0] as fallback
+  3. Group counts by location: present, absent, late, on-leave
+  4. Return per-location breakdown + totals
+
+Returns:
+  {
+    locations: [
+      { locationId, locationName, present: 5, absent: 2, late: 1, onLeave: 1 },
+      ...
+    ],
+    totals: { present: 12, absent: 3, late: 2, onLeave: 3 }
+  }
+```
+
+---
+
+### G15: Leave Cancellation Validation Rules (was Gap M3)
+
+**Added to `leaveRequests` `beforeChange` hook:**
+```
+beforeChange (status → 'cancelled'):
+  1. If previous status was 'pending' → allow freely
+  2. If previous status was 'approved':
+     a. If startDate > today → allow, restore leaveBalance days
+     b. If startDate <= today → block with error "Cannot cancel past/ongoing leave. Contact admin."
+        (Admin with 'leaveRequests:update' permission can override)
+  3. When restoring attendanceLogs:
+     - Only update logs where status = 'on-leave' AND shiftEntries is empty
+     - Never delete/modify logs that have real punch data (shiftEntries with punchIn)
+     - Set those empty logs back to status = 'absent'
+```
+
+---
+
+### G16: Report Endpoints (was Gap M4)
+
+```
+GET /api/reports/attendance-summary
+  Query: ?groupBy=department|designation&month=3&year=2025
+  Auth: Admin / HR (requires 'reports:attendanceSummary' permission)
+  Returns: [
+    { group: "Design", present: 120, absent: 15, late: 8, leaveCount: 10, avgHoursPerDay: 7.5 },
+    ...
+  ]
+
+GET /api/reports/payroll-summary
+  Query: ?groupBy=department|designation&month=3&year=2025
+  Auth: Admin / HR (requires 'reports:payrollSummary' permission)
+  Returns: [
+    { group: "Design", headcount: 8, totalGross: 450000, totalDeductions: 55000, totalNet: 395000 },
+    ...
+  ]
+
+GET /api/reports/organization-overview
+  Auth: Admin (requires 'reports:organizationOverview' permission)
+  Returns: {
+    totalEmployees: 32, activeEmployees: 28, onLeave: 3, terminated: 1,
+    activeProjects: 5, completedProjects: 12,
+    currentMonthRevenue: 850000, currentMonthExpenses: 320000,
+    attendanceRate: 92.5  // % this month
+  }
+```
+
+---
+
+### G17: Overtime Pay Calculation (was Gap M5)
+
+**New field in `companySettings`:** `overtimeRateMultiplier` (Number, default: 1.5)
+
+**Added to payroll generation logic (`POST /api/payroll/generate`):**
+```
+For each employee:
+  e. Compute overtime pay:
+     - hourlyRate = employee.salary.base / workingDaysInMonth / workingHoursPerDay
+     - overtimePay = hourlyRate × overtimeHours × companySettings.overtimeRateMultiplier
+     - If overtimePay > 0: add to earnings[] as { component: 'Overtime', amount: overtimePay }
+```
+
+---
+
+### G19: `createdBy` Field Conflict (was Gap L2)
+
+`modifyCollection()` already auto-adds `createdBy` and `updatedBy` to every collection, with a `beforeChange` hook that sets them from `req.user.id`.
+
+**Resolution:** The `tasks` collection definition must **NOT** include a `createdBy` field — it's already injected automatically. The existing `modifyCollection()` hook handles setting it on create. No code change needed in the plan — just an implementation note.
+
+---
+
+### G20: Soft-Delete Strategy (was Gap L4)
+
+**Pattern:**
+- Collections **with `status` field** (employees, projects, tasks, invoices, loans, etc.): use status-based archival (`terminated`, `cancelled`, `closed`). No hard delete — `delete` permission set to `false` via RBAC.
+- Collections **without `status` field** (taskComments, timeEntries, invoiceItems, loanTransactions): hard delete is allowed but controlled via RBAC `delete` permission. Only admin roles get `{slug}:delete`.
+- The `modifyCollection()` already wraps `delete` access via `setAccessControl()`, so deletes are permission-controlled.
+
+---
+
+### G21: Holidays API for Employees (was Gap L5)
+
+`holidays` collection gets `holidays:read` permission assigned to all roles (including Employee). No custom endpoint needed — employees use standard Payload REST:
+```
+GET /api/holidays?where[year][equals]=2025&sort=date
+```
+This works because Payload auto-generates REST endpoints, and the RBAC system grants `holidays:read` to the Employee role.
+
+---
+
+### L3: `saveToJWT` for Roles
+
+**Implementation note:** Add `saveToJWT: true` to the `role` field in `Users.ts` to include role IDs in the JWT token. Full permissions are still looked up at runtime by `setAccessControl()`, but having role IDs in JWT avoids an extra DB query for the role lookup step.
+
+---
+
+### L6: Vercel Cron — Batch Strategy
+
+All scheduled checks are batched into **one daily cron job** (`check-overdue-tasks`). This job handles:
+1. Overdue task notifications (rate-limited by `reminderSentAt`)
+2. Missed milestone auto-status update
+3. Any future scheduled checks
+
+Vercel free tier supports this (1 cron/day is sufficient since all checks are batched).
