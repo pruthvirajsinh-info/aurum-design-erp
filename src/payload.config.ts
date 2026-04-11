@@ -4,6 +4,7 @@ import path from 'path';
 import { buildConfig } from 'payload';
 import { fileURLToPath } from 'url';
 import sharp from 'sharp';
+import { openapi, swaggerUI } from 'payload-oapi';
 
 import CollectionList from './collections/CollectionList';
 import { setOnInit } from './utils/setOnInit';
@@ -31,5 +32,16 @@ export default buildConfig({
     },
   }),
   sharp,
-  plugins: [],
+  plugins: [
+    openapi({
+      openapiVersion: '3.1',
+      metadata: {
+        title: 'Aurum Design ERP API',
+        description:
+          'REST API for HR, Attendance, Payroll, Project Management, and Billing modules',
+        version: '1.0.0',
+      },
+    }),
+    swaggerUI({}),
+  ],
 });
