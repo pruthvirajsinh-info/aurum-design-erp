@@ -1,9 +1,16 @@
 import { Payload } from 'payload';
 import { baseCollectionList, actions } from './const';
 
-const { SUPER_ADMIN_USERNAME, SUPER_ADMIN_PASSWORD } = process.env;
+const { SUPER } = process.env;
+const [email, password] = SUPER?.split(',') || [];
 
 export const setOnInit = async (payload: Payload) => {
+
+  if (!email || !password) {
+    console.log('SUPER environment variable is not set');
+    return;
+  }
+
   const filteredCollections = baseCollectionList
     .map((c) => c.slug)
     .filter((slug): slug is string => Boolean(slug) && !slug.startsWith('payload-'));
@@ -51,29 +58,52 @@ export const setOnInit = async (payload: Payload) => {
 
   let superAdminID: any;
 
-  const superAdminRole = await payload.find({
+  let superAdminRoleResult = await payload.find({
     collection: 'roles',
     where: {
-      title: {
-        equals: 'Super Admin',
+      slug: {
+        equals: 'super-admin',
       },
     },
     limit: 1,
   });
 
-  if (!superAdminRole.docs.length) {
-    const superAdminCreated = await payload.create({
+  if (superAdminRoleResult.docs.length === 0) {
+    // Check if role exists by title (Migration support)
+    const existingByTitle = await payload.find({
       collection: 'roles',
-      data: {
-        title: 'Super Admin',
-        permissions: permissionIds,
+      where: {
+        title: {
+          equals: 'Super Admin',
+        },
       },
+      limit: 1,
     });
 
-    console.log('Super Admin role created');
-    superAdminID = superAdminCreated.id;
+    if (existingByTitle.docs.length > 0) {
+      console.log('Migrating existing Super Admin role to include slug...');
+      const updatedRole = await payload.update({
+        collection: 'roles',
+        id: existingByTitle.docs[0].id,
+        data: {
+          slug: 'super-admin',
+        },
+      });
+      superAdminID = updatedRole.id;
+    } else {
+      const superAdminCreated = await payload.create({
+        collection: 'roles',
+        data: {
+          title: 'Super Admin',
+          slug: 'super-admin',
+          permissions: permissionIds,
+        },
+      });
+      console.log('Super Admin role created');
+      superAdminID = superAdminCreated.id;
+    }
   } else {
-    superAdminID = superAdminRole.docs[0].id;
+    superAdminID = superAdminRoleResult.docs[0].id;
   }
 
   const superAdminUser = await payload.find({
@@ -81,7 +111,7 @@ export const setOnInit = async (payload: Payload) => {
     limit: 1,
     where: {
       email: {
-        equals: SUPER_ADMIN_USERNAME || 'admin@admin.com',
+        equals: email,
       },
     },
   });
@@ -90,8 +120,8 @@ export const setOnInit = async (payload: Payload) => {
     await payload.create({
       collection: 'users',
       data: {
-        email: SUPER_ADMIN_USERNAME || 'admin@admin.com',
-        password: SUPER_ADMIN_PASSWORD || 'admin123',
+        email: email,
+        password: password,
         role: [superAdminID],
       },
     });

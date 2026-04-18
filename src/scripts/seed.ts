@@ -3,6 +3,9 @@ import { getPayload } from 'payload';
 import config from '../payload.config';
 import { actions } from '../utils/const';
 
+const { SUPER } = process.env;
+const [email, password] = SUPER?.split(',') || [];
+
 const seed = async () => {
   console.log('--- Database Seed Started ---');
   
@@ -69,9 +72,9 @@ const seed = async () => {
   // 4. Create Roles
   console.log('Creating roles (Super Admin, admin-user, frontend-user)...');
   const roles = [
-    { title: 'Super Admin', permissions: allPermissionIds },
-    { title: 'admin-user', permissions: adminReadPermissionIds },
-    { title: 'frontend-user', permissions: readOnlyPermissionIds },
+    { title: 'Super Admin', slug: 'super-admin', permissions: allPermissionIds },
+    { title: 'Admin User', slug: 'admin-user', permissions: adminReadPermissionIds },
+    { title: 'Frontend User', slug: 'frontend-user', permissions: readOnlyPermissionIds },
   ];
 
   const roleMap: Record<string, number> = {};
@@ -79,8 +82,8 @@ const seed = async () => {
     const existingRole = await payload.find({
       collection: 'roles',
       where: {
-        title: {
-          equals: roleData.title,
+        slug: {
+          equals: roleData.slug,
         },
       },
     });
@@ -90,18 +93,15 @@ const seed = async () => {
         collection: 'roles',
         data: {
           title: roleData.title,
+          slug: roleData.slug,
           permissions: roleData.permissions,
         },
       });
-      roleMap[roleData.title] = role.id as number;
+      roleMap[roleData.slug] = role.id as number;
     } else {
-      roleMap[roleData.title] = existingRole.docs[0].id as number;
+      roleMap[roleData.slug] = existingRole.docs[0].id as number;
     }
   }
-
-  // 5. Create Super Admin User
-  const email = process.env.SUPER_ADMIN_USERNAME || 'admin@admin.com';
-  const password = process.env.SUPER_ADMIN_PASSWORD || 'admin123';
 
   console.log(`Checking for Super Admin user: ${email}...`);
   const existingUser = await payload.find({
@@ -119,7 +119,7 @@ const seed = async () => {
       data: {
         email,
         password,
-        role: [roleMap['Super Admin']],
+        role: [roleMap['super-admin']],
       },
     });
     console.log(`Super Admin user created.`);

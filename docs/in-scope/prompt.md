@@ -59,7 +59,7 @@ Authorise employees to punch-in for their shift based on the location assigned b
 
 
 
-2 project and task management
+# 2 project and task management
 
 2.1 :Manage complicated projects easily
 

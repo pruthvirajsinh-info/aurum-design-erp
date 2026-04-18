@@ -8,7 +8,7 @@ export const Users: CollectionConfig = {
       if (!user?.role) return true;
       const roleArray = Array.isArray(user.role) ? user.role : [user.role];
       const isSuperAdmin = roleArray.some((r: any) => 
-        (typeof r === 'object' ? r.title : r) === 'Super Admin'
+         (typeof r === 'object' ? r.slug : r) === 'super-admin'
       );
       return !isSuperAdmin;
     },

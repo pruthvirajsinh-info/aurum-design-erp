@@ -128,6 +128,7 @@ export interface UserAuthOperations {
 export interface User {
   id: number;
   role: (number | Role)[];
+  _permissions?: string[] | null;
   createdBy?: (number | null) | User;
   updatedBy?: (number | null) | User;
   updatedAt: string;
@@ -156,6 +157,10 @@ export interface User {
 export interface Role {
   id: number;
   title: string;
+  /**
+   * Unique identifier for the role (small letters and "-" only)
+   */
+  slug: string;
   permissions?: (number | Permission)[] | null;
   createdBy?: (number | null) | User;
   updatedBy?: (number | null) | User;
@@ -284,6 +289,7 @@ export interface PayloadMigration {
  */
 export interface UsersSelect<T extends boolean = true> {
   role?: T;
+  _permissions?: T;
   createdBy?: T;
   updatedBy?: T;
   updatedAt?: T;
@@ -341,6 +347,7 @@ export interface PermissionsSelect<T extends boolean = true> {
  */
 export interface RolesSelect<T extends boolean = true> {
   title?: T;
+  slug?: T;
   permissions?: T;
   createdBy?: T;
   updatedBy?: T;

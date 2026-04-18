@@ -12,6 +12,20 @@ export const Roles: CollectionConfig = {
       required: true,
     },
     {
+      name: 'slug',
+      type: 'text',
+      required: true,
+      unique: true,
+      admin: {
+        description: 'Unique identifier for the role (small letters and "-" only)',
+      },
+      validate: (val: any) => {
+        if (!val || typeof val !== 'string') return 'Slug is required';
+        const regex = /^[a-z-]+$/;
+        return regex.test(val) || 'Slug must only contain small letters and hyphens ("-")';
+      },
+    },
+    {
       name: 'permissions',
       type: 'relationship',
       relationTo: 'permissions',
